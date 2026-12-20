@@ -1,8 +1,4 @@
 {
-  "onexbet": {
-    "url": "https://reffpa.com/L?tag=d_6510922m_1599c_{sub}&site=6510922&ad=1599"
-  },
-  "betway": {
-    "url": "https://YOUR-OTHER-AFFILIATE-LINK?clickid={sub}"
-  }
+  "onexbet": "https://YOUR-1XPARTNERS-TRACKING-LINK?sub={sub}",
+  "betway": "https://YOUR-OTHER-AFFILIATE-LINK?clickid={sub}"
 }

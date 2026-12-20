@@ -7,6 +7,8 @@ SureStake - surebet alert bot (MVP)
 import os
 import json
 import hashlib
+import html
+import re
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -18,8 +20,11 @@ from datetime import datetime, timezone
 
 import requests
 from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -215,29 +220,47 @@ def find_arbs(ev):
 
 def format_alert(a, bankroll, plan="", cid=0):
     tot = sum(1 / v[0] for v in a["legs"].values())
-    start = parse_ts(a["start"]).strftime("%a %d %b %H:%M UTC")
+    start = parse_ts(a["start"]).strftime("%a %d %b, %H:%M UTC")
     market = a["market"] + (f" {a['point']}" if a["point"] is not None else "")
     lines = [
-        f"SureStake | {a['profit']:.2f}% | {a['sport']}",
+        f"🎯 SureStake | +{a['profit']:.2f}% | {a['sport']}",
         f"{a['home']} vs {a['away']}",
-        f"Kickoff: {start}",
-        f"Market: {market}",
+        f"🕒 Kickoff: {start}",
+        f"📌 Market: {market}",
         "",
     ]
     any_link = False
     for name, (eff, book, raw, bkey) in a["legs"].items():
         stake = bankroll * (1 / eff) / tot
-        lines.append(f"{name} @ {raw} on {book}: KSh {stake:,.0f}")
-        link = book_link(bkey, plan, cid)
-        if link:
-            lines.append(f"   Open {book}: {link}")
+        lines.append(f"▪️ {name} @ {raw} on {book}: KSh {stake:,.0f}")
+        if book_link(bkey, plan, cid):
             any_link = True
     note = " (after tax)" if TAXED_BOOKS and (STAKE_TAX_PCT or WIN_TAX_PCT) else ""
-    lines += ["", f"Bankroll KSh {bankroll:,.0f} -> return about KSh {bankroll / tot:,.0f}{note}",
-              "Odds move fast. Check each price before you place any leg."]
+    lines += ["", f"💰 Bankroll KSh {bankroll:,.0f} → return about KSh {bankroll / tot:,.0f}{note}",
+              "⚠️ Odds move fast. Check each price before you place any leg."]
     if any_link:
         lines.append("Some links are affiliate links: we may earn a commission at no cost to you.")
     return "\n".join(lines)
+
+
+def alert_buttons(a, plan, cid):
+    rows = []
+    for name, (eff, book, raw, bkey) in a["legs"].items():
+        link = book_link(bkey, plan, cid)
+        if link:
+            rows.append([InlineKeyboardButton(f"🔗 Open {book} ({name})", url=link)])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+async def safe_send(bot, cid, text, markup=None):
+    """Send with buttons; if Telegram rejects the buttons (e.g. a bad link), resend without them."""
+    try:
+        return await bot.send_message(cid, text, reply_markup=markup)
+    except BadRequest:
+        if markup is None:
+            raise
+        log.warning("buttons rejected, resending plain")
+        return await bot.send_message(cid, text)
 
 
 async def tick(context: ContextTypes.DEFAULT_TYPE):
@@ -271,7 +294,8 @@ async def tick(context: ContextTypes.DEFAULT_TYPE):
                 if db.execute("select 1 from sent where chat_id=? and key=?", (cid, key)).fetchone():
                     continue
                 try:
-                    await context.bot.send_message(cid, format_alert(a, bankroll, plan, cid))
+                    await safe_send(context.bot, cid, format_alert(a, bankroll, plan, cid),
+                                    alert_buttons(a, plan, cid))
                     db.execute("insert into sent values(?,?,?)", (cid, key, ts))
                     db.commit()
                     sent_today += 1
@@ -283,13 +307,9 @@ async def tick(context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- bot commands ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    get_user(update.effective_chat.id)
-    await update.message.reply_text(
-        "Welcome to SureStake: live surebet alerts with stake splits.\n\n"
-        f"Basic - KSh {PLANS['basic']['price']:,}/month: 1X2 and moneyline arbs, delayed alerts, up to 10 a day.\n"
-        f"Premium - KSh {PLANS['premium']['price']:,}/month: instant alerts, totals markets, no daily cap.\n\n"
-        "/pay basic or /pay premium to subscribe with M-Pesa\n/crypto basic usdt to pay with crypto\n/books for bookmaker sign-up links\n/status to see your plan\n/bankroll 20000 to set your stake budget"
-    )
+    ctx.user_data.pop("await", None)
+    text, markup = home_screen(update.effective_chat.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=HTML)
 
 
 async def pay(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -307,37 +327,42 @@ async def pay(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def crypto(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not NP_KEY:
-        await update.message.reply_text("Crypto payments aren't enabled yet. Use /pay for M-Pesa.")
-        return
-    plan = ctx.args[0].lower() if ctx.args else ""
-    coin = ctx.args[1].lower() if len(ctx.args) > 1 else "usdt"
-    if plan not in PLANS or coin not in COINS:
-        await update.message.reply_text(
-            "Usage: /crypto basic usdt\nPlans: basic, premium\nCoins: " + ", ".join(COINS))
-        return
-    cid = update.effective_chat.id
-    get_user(cid)
+async def create_crypto_payment(cid, plan, coin):
+    """Create a NOWPayments payment. Returns (html_text, markup)."""
     try:
         d = await asyncio.to_thread(np_request, "POST", "/payment", json={
             "price_amount": USD_PRICES[plan], "price_currency": "usd", "pay_currency": COINS[coin],
             "order_id": f"{cid}-{plan}-{int(time.time())}", "order_description": f"SureStake {plan} 30 days"})
     except Exception:
         log.exception("nowpayments create failed")
-        await update.message.reply_text("Couldn't create the crypto payment right now. Try again or use /pay for M-Pesa.")
-        return
+        return ("Couldn't create the crypto payment right now. Please try again, or choose M-Pesa.",
+                kb([btn("‹ Back", f"sub:{plan}")]))
     db.execute("insert into crypto values(?,?,?,?,?,?,?,?)",
                (str(d["payment_id"]), cid, plan, d.get("payment_status", "waiting"),
                 d["pay_address"], str(d["pay_amount"]), d["pay_currency"], time.time()))
     db.commit()
-    net = " (TRON / TRC20 network)" if d["pay_currency"] == "usdttrc20" else ""
-    await update.message.reply_text(
-        f"{plan.title()} plan: send exactly {d['pay_amount']} {d['pay_currency'].upper()}{net} to:\n\n"
-        f"{d['pay_address']}\n\n"
-        "Use the exact amount and the right network. Sending the wrong amount or network can mean lost funds "
-        "or no activation. Your plan activates automatically once the payment is confirmed. "
-        "Pay soon, because the payment window is limited.")
+    net = "\nNetwork: <b>TRON (TRC20)</b>" if d["pay_currency"] == "usdttrc20" else ""
+    text = (f"<b>Pay with crypto: {plan.title()}</b>\n{SEP}\n"
+            f"Send exactly:\n<code>{esc(d['pay_amount'])} {esc(d['pay_currency'].upper())}</code>{net}\n\n"
+            f"To this address (tap to copy):\n<code>{esc(d['pay_address'])}</code>\n{SEP}\n"
+            "⚠️ Use the exact amount and the right network. A wrong amount or network can mean lost funds or no activation.\n"
+            "✅ Your plan activates automatically once the payment confirms. We check every minute.")
+    return text, kb([home_btn()])
+
+
+async def crypto(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not NP_KEY:
+        await update.message.reply_text("Crypto payments aren't enabled yet. Use /menu to pay with M-Pesa.")
+        return
+    plan = ctx.args[0].lower() if ctx.args else ""
+    coin = ctx.args[1].lower() if len(ctx.args) > 1 else "usdt"
+    if plan not in PLANS or coin not in COINS:
+        await update.message.reply_text("Usage: /crypto basic usdt\nPlans: basic, premium\nCoins: " + ", ".join(COINS))
+        return
+    cid = update.effective_chat.id
+    get_user(cid)
+    text, markup = await create_crypto_payment(cid, plan, coin)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=HTML)
 
 
 async def check_crypto(context: ContextTypes.DEFAULT_TYPE):
@@ -374,66 +399,79 @@ async def check_crypto(context: ContextTypes.DEFAULT_TYPE):
             log.warning("notify failed %s: %s", cid, e)
 
 
-async def paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    cid = update.effective_chat.id
+async def submit_payment_code(bot, cid, code):
+    """Record an M-Pesa code against the user's chosen plan and ask the admin to verify. Returns (ok, message)."""
     u = get_user(cid)
-    if not ctx.args or not u[3]:
-        await update.message.reply_text("Choose a plan first with /pay basic or /pay premium, then send /paid CODE")
-        return
-    code = ctx.args[0].upper()
+    if not u[3]:
+        return False, "Choose a plan first: open /menu, then Plans & Subscribe."
+    code = code.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{8,12}", code):
+        return False, "That doesn't look like an M-Pesa code (about 10 letters and numbers). Check the SMS and send it again."
     try:
         cur = db.execute("insert into payments(chat_id, plan, code, created) values(?,?,?,?)",
                          (cid, u[3], code, time.time()))
         db.commit()
     except sqlite3.IntegrityError:
-        await update.message.reply_text("That code has already been submitted.")
+        return False, "That code has already been submitted."
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"💳 New M-Pesa payment #{cur.lastrowid}\nPlan: {u[3]} (KSh {PLANS[u[3]]['price']:,})\n"
+            f"Code: {code}\nChat: {cid}\n\nVerify it in your M-Pesa statement before approving.",
+            reply_markup=kb([btn("✅ Approve", f"ap:{cur.lastrowid}"), btn("❌ Reject", f"rj:{cur.lastrowid}")]))
+    except Exception as e:
+        log.warning("admin notify failed: %s", e)
+    return True, "✅ Got it! You'll be activated as soon as your payment is confirmed."
+
+
+async def paid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        await update.message.reply_text("Usage: /paid CODE. Or use /menu and tap Plans & Subscribe.")
         return
-    await update.message.reply_text("Got it. You'll be activated once your payment is confirmed.")
-    await ctx.bot.send_message(
-        ADMIN_ID, f"Payment #{cur.lastrowid}: {u[3]} (KSh {PLANS[u[3]]['price']:,}), code {code}, chat {cid}\n"
-                  f"Check it in your M-Pesa statement, then /approve {cur.lastrowid} or /reject {cur.lastrowid}")
+    _, msg = await submit_payment_code(ctx.bot, update.effective_chat.id, ctx.args[0])
+    await update.message.reply_text(msg)
+
+
+async def approve_payment(bot, pid, approve=True):
+    row = db.execute("select chat_id, plan from payments where id=? and status='pending'", (pid,)).fetchone()
+    if not row:
+        return "No pending payment with that id (maybe already handled)."
+    cid, plan = row
+    if approve:
+        exp = activate(cid, plan)
+        db.execute("update payments set status='approved' where id=?", (pid,))
+        db.commit()
+        msg, markup = (f"✅ Payment confirmed. {plan.title()} is active until {fmt_date(exp)}.",
+                       kb([btn("📊 My Plan", "myplan"), btn("🏠 Menu", "home")]))
+        result = f"Approved #{pid}."
+    else:
+        db.execute("update payments set status='rejected' where id=?", (pid,))
+        db.commit()
+        msg, markup = ("We couldn't verify that payment. Please check the code and try again.",
+                       kb([btn("💳 Try again", "sub:" + plan)]))
+        result = f"Rejected #{pid}."
+    try:
+        await bot.send_message(cid, msg, reply_markup=markup)
+    except Exception as e:
+        log.warning("notify failed %s: %s", cid, e)
+    return result
 
 
 async def approve(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != ADMIN_ID or not ctx.args:
         return
-    row = db.execute("select chat_id, plan from payments where id=? and status='pending'",
-                     (ctx.args[0],)).fetchone()
-    if not row:
-        await update.message.reply_text("No pending payment with that id.")
-        return
-    cid, plan = row
-    exp = activate(cid, plan)
-    db.execute("update payments set status='approved' where id=?", (ctx.args[0],))
-    db.commit()
-    await update.message.reply_text(f"Approved #{ctx.args[0]}.")
-    await ctx.bot.send_message(cid, f"Payment confirmed. {plan.title()} is active until "
-                                    f"{datetime.fromtimestamp(exp, timezone.utc):%d %b %Y}.")
+    await update.message.reply_text(await approve_payment(ctx.bot, ctx.args[0], True))
 
 
 async def reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id != ADMIN_ID or not ctx.args:
         return
-    row = db.execute("select chat_id from payments where id=? and status='pending'", (ctx.args[0],)).fetchone()
-    if not row:
-        await update.message.reply_text("No pending payment with that id.")
-        return
-    db.execute("update payments set status='rejected' where id=?", (ctx.args[0],))
-    db.commit()
-    await update.message.reply_text(f"Rejected #{ctx.args[0]}.")
-    await ctx.bot.send_message(row[0], "We couldn't verify that payment. Please check the code and try again.")
+    await update.message.reply_text(await approve_payment(ctx.bot, ctx.args[0], False))
 
 
 async def books(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    cid = update.effective_chat.id
-    u = get_user(cid)
-    plan = u[1] if is_active(u) else "none"
-    rows = [f"{k}: {book_link(k, plan, cid)}" for k in sorted(load_links())]
-    if not rows:
-        await update.message.reply_text("No bookmaker links configured yet.")
-        return
-    await update.message.reply_text(
-        "Bookmakers:\n" + "\n".join(rows) + "\n\nThese are affiliate links: we may earn a commission at no cost to you.")
+    text, markup = books_screen(update.effective_chat.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=HTML, disable_web_page_preview=True)
 
 
 async def reminders(context: ContextTypes.DEFAULT_TYPE):
@@ -453,7 +491,7 @@ async def reminders(context: ContextTypes.DEFAULT_TYPE):
         db.commit()
         if msg:
             try:
-                await context.bot.send_message(cid, msg)
+                await context.bot.send_message(cid, msg, reply_markup=kb([btn("🔁 Renew now", "plans")]))
             except Exception as e:
                 log.warning("reminder failed %s: %s", cid, e)
 
@@ -556,9 +594,7 @@ def start_health_server():
     log.info("health server on port %s", port)
 
 
-async def subscribers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != ADMIN_ID:
-        return
+def subscribers_text():
     now = time.time()
     rows = db.execute(
         "select chat_id, plan, expires from users where plan is not null and expires>? order by expires",
@@ -581,34 +617,36 @@ async def subscribers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                   for cid, plan, exp in rows[:25]]
         if len(rows) > 25:
             lines.append(f"...and {len(rows) - 25} more")
-    await update.message.reply_text("\n".join(lines))
+    return "\n".join(lines)
 
 
-async def stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.id != ADMIN_ID:
-        return
+async def subscribers(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id == ADMIN_ID:
+        await update.message.reply_text(subscribers_text())
+
+
+def stats_text():
     now = time.time()
     n, avg, mx = db.execute(
         "select count(*), avg(last_seen-first_seen), max(last_seen-first_seen) from arbs where first_seen>?",
         (now - 86400,)).fetchone()
     sent_today = db.execute("select count(*) from sent where sent_at>=?", (now - now % 86400,)).fetchone()[0]
     if not n:
-        await update.message.reply_text(f"No arbs found in the last 24h. Alerts sent today: {sent_today}.")
-        return
-    await update.message.reply_text(
-        f"Last 24h: {n} arbs found.\n"
-        f"Average lifetime: {avg:.0f}s, longest: {mx:.0f}s (these are lower bounds: an arb seen in a single "
-        f"poll counts as 0s, and polling runs every {POLL_SECONDS}s).\n"
-        f"Alerts sent today: {sent_today}.")
+        return f"No arbs found in the last 24h. Alerts sent today: {sent_today}."
+    return (f"Last 24h: {n} arbs found.\n"
+            f"Average lifetime: {avg:.0f}s, longest: {mx:.0f}s (lower bounds: an arb seen in a single "
+            f"poll counts as 0s, and polling runs every {POLL_SECONDS}s).\n"
+            f"Alerts sent today: {sent_today}.")
+
+
+async def stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.id == ADMIN_ID:
+        await update.message.reply_text(stats_text())
 
 
 async def status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    u = get_user(update.effective_chat.id)
-    if is_active(u):
-        exp = datetime.fromtimestamp(u[2], timezone.utc)
-        await update.message.reply_text(f"Plan: {u[1].title()} until {exp:%d %b %Y}\nBankroll: KSh {u[4]:,.0f}")
-    else:
-        await update.message.reply_text("No active plan. Use /pay basic or /pay premium.")
+    text, markup = myplan_screen(update.effective_chat.id)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=HTML)
 
 
 async def bankroll(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -624,13 +662,301 @@ async def bankroll(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Bankroll set to KSh {amount:,.0f}. Stake splits will use this.")
 
 
+# ---------- inline menus ----------
+SEP = "━━━━━━━━━━━━━━━"
+HTML = ParseMode.HTML
+BOOK_NAMES = {"onexbet": "1xBet", "betway": "Betway", "pinnacle": "Pinnacle", "marathonbet": "Marathonbet"}
+COIN_LABELS = {"usdt": "💵 USDT (TRC20)", "btc": "₿ Bitcoin", "eth": "◆ Ethereum", "ltc": "Ł Litecoin", "trx": "⚡ Tron"}
+BANKROLL_PRESETS = (5000, 10000, 20000, 50000)
+
+
+def esc(x):
+    return html.escape(str(x))
+
+
+def fmt_date(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%d %b %Y")
+
+
+def btn(text, data):
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+def kb(*rows):
+    return InlineKeyboardMarkup([list(r) for r in rows])
+
+
+def home_btn():
+    return btn("🏠 Menu", "home")
+
+
+def home_screen(cid):
+    u = get_user(cid)
+    if is_active(u):
+        status_line = f"✅ <b>{u[1].title()}</b> plan active until <b>{fmt_date(u[2])}</b>"
+    else:
+        status_line = "⚪ No active plan yet"
+    text = (f"<b>🎯 SureStake</b>\n<i>Surebet alerts with ready-made stake splits</i>\n{SEP}\n"
+            f"{status_line}\n{SEP}\nWhat would you like to do?")
+    rows = [[btn("💎 Plans & Subscribe", "plans")],
+            [btn("📊 My Plan", "myplan"), btn("💰 Bankroll", "bankroll")],
+            [btn("🏦 Bookmakers", "books"), btn("❓ How it works", "how")]]
+    if cid == ADMIN_ID:
+        rows.append([btn("🛠 Admin Panel", "admin")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def plans_screen():
+    b, p = PLANS["basic"], PLANS["premium"]
+    text = (f"<b>💎 Plans &amp; Pricing</b>\n{SEP}\n"
+            f"🥈 <b>Basic: KSh {b['price']:,} / month</b>\n"
+            f"• 1X2 and moneyline arbs\n• Alerts delayed by {b['delay'] // 60} min\n"
+            f"• Up to {b['daily_cap']} alerts a day\n• Stake calculator\n\n"
+            f"🥇 <b>Premium: KSh {p['price']:,} / month</b>\n"
+            f"• Instant alerts\n• Totals (over/under) markets too\n• No daily limit\n• Stake calculator\n{SEP}\n"
+            "Pay with M-Pesa or crypto. Each plan lasts 30 days, and renewing adds time on top of what's left.")
+    return text, kb([btn(f"🥈 Basic · KSh {b['price']:,}", "sub:basic")],
+                    [btn(f"🥇 Premium · KSh {p['price']:,}", "sub:premium")],
+                    [btn("‹ Back", "home")])
+
+
+def method_screen(plan):
+    price = PLANS[plan]["price"]
+    text = (f"<b>Subscribe: {plan.title()}</b>\n{SEP}\n"
+            f"KSh {price:,} for 30 days (about ${USD_PRICES[plan]:g} in crypto)\n{SEP}\nHow would you like to pay?")
+    row = [btn("📱 M-Pesa", f"mp:{plan}")]
+    if NP_KEY:
+        row.append(btn("₿ Crypto", f"cr:{plan}"))
+    return text, kb(row, [btn("‹ Back", "plans")])
+
+
+def mpesa_screen(cid, plan):
+    get_user(cid)
+    db.execute("update users set pending_plan=? where chat_id=?", (plan, cid))
+    db.commit()
+    text = (f"<b>Pay with M-Pesa: {plan.title()}</b>\n{SEP}\n"
+            f"1️⃣ Send <b>KSh {PLANS[plan]['price']:,}</b> to:\n<code>{esc(PAY_NUMBER)}</code> ({esc(PAY_NAME)})\n\n"
+            "2️⃣ When you get the M-Pesa confirmation SMS, tap the button below and send me the code.\n"
+            f"{SEP}\nYou'll be activated once the payment is verified.")
+    return text, kb([btn("✅ I've paid", f"paid:{plan}")], [btn("‹ Back", f"sub:{plan}")])
+
+
+def crypto_screen(plan):
+    text = (f"<b>Pay with crypto: {plan.title()}</b>\n{SEP}\nPrice: about <b>${USD_PRICES[plan]:g}</b>\n"
+            "Choose a coin. USDT on the Tron network usually has the lowest fees.")
+
+    def c(k):
+        return btn(COIN_LABELS[k], f"cc:{plan}:{k}")
+    return text, kb([c("usdt"), c("btc")], [c("eth"), c("ltc")], [c("trx")], [btn("‹ Back", f"sub:{plan}")])
+
+
+def myplan_screen(cid):
+    u = get_user(cid)
+    if is_active(u):
+        cfg = PLANS[u[1]]
+        left = max(0, int((u[2] - time.time()) // 86400))
+        delay = "instant" if cfg["delay"] == 0 else f"{cfg['delay'] // 60} min delay"
+        cap = "no daily limit" if cfg["daily_cap"] > 1000 else f"up to {cfg['daily_cap']} a day"
+        text = (f"<b>📊 My Plan</b>\n{SEP}\n🏷 Plan: <b>{u[1].title()}</b>\n"
+                f"📅 Active until: <b>{fmt_date(u[2])}</b> ({left} days left)\n"
+                f"⚡ Alerts: {delay}, {cap}\n💰 Bankroll: <b>KSh {u[4]:,.0f}</b>")
+        rows = [[btn("🔁 Renew / Upgrade", "plans")], [btn("💰 Change bankroll", "bankroll")], [home_btn()]]
+    else:
+        text = (f"<b>📊 My Plan</b>\n{SEP}\nYou don't have an active plan yet.\n"
+                f"💰 Bankroll: <b>KSh {u[4]:,.0f}</b>")
+        rows = [[btn("💎 See plans", "plans")], [home_btn()]]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def bankroll_screen(cid, saved=False):
+    u = get_user(cid)
+    note = "\n✅ <b>Saved.</b>" if saved else ""
+    text = (f"<b>💰 Bankroll</b>\n{SEP}\nCurrent: <b>KSh {u[4]:,.0f}</b>{note}\n\n"
+            "This is the total amount you split across the legs of an alert. Pick a preset or enter your own.")
+    presets = [btn(f"{v:,}", f"br:{v}") for v in BANKROLL_PRESETS]
+    return text, kb(presets[:2], presets[2:], [btn("✏️ Custom amount", "br:custom")], [btn("‹ Back", "home")])
+
+
+def books_screen(cid):
+    u = get_user(cid)
+    plan = u[1] if is_active(u) else "none"
+    rows = []
+    for k in sorted(load_links()):
+        url = book_link(k, plan, cid)
+        if url:
+            rows.append([InlineKeyboardButton(f"🔗 Open {BOOK_NAMES.get(k, k.title())}", url=url)])
+    if rows:
+        text = (f"<b>🏦 Bookmakers</b>\n{SEP}\nOpen an account to place the legs of an alert.\n\n"
+                "<i>These are affiliate links: we may earn a commission at no cost to you.</i>")
+    else:
+        text = f"<b>🏦 Bookmakers</b>\n{SEP}\nNo bookmaker links are available yet."
+    rows.append([btn("‹ Back", "home")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def how_screen():
+    text = (f"<b>❓ How it works</b>\n{SEP}\n"
+            "1️⃣ We scan odds across bookmakers every couple of minutes.\n"
+            "2️⃣ When prices at different bookmakers lock in a profit whatever the result, you get an alert.\n"
+            "3️⃣ The alert shows which bookmaker to use for each outcome and how much to stake from your bankroll.\n"
+            "4️⃣ Place every leg quickly, before the odds move.\n"
+            f"{SEP}\n⚠️ Surebets are low-risk, not risk-free. Odds can change, bets can be limited or rejected, "
+            "and taxes and fees apply. Alerts are information, not a guarantee of profit. 18+ only, and only use "
+            "money you can afford to tie up.")
+    return text, kb([btn("💎 Plans & Subscribe", "plans")], [btn("‹ Back", "home")])
+
+
+def admin_screen(note=""):
+    now = time.time()
+    active = db.execute("select count(*) from users where plan is not null and expires>?", (now,)).fetchone()[0]
+    pending = db.execute("select count(*) from payments where status='pending'").fetchone()[0]
+    text = (f"<b>🛠 Admin Panel</b>\n{SEP}\nActive subscribers: <b>{active}</b>\nPending M-Pesa payments: <b>{pending}</b>"
+            + (f"\n\n{note}" if note else ""))
+    return text, kb([btn("👥 Subscribers", "adm:subs"), btn("📈 Stats", "adm:stats")],
+                    [btn(f"🧾 Pending ({pending})", "adm:pending"), btn("💾 Backup", "adm:backup")],
+                    [btn("‹ Back", "home")])
+
+
+def pending_screen():
+    rows = db.execute("select id, chat_id, plan, code from payments where status='pending' order by id limit 8").fetchall()
+    if not rows:
+        return f"<b>🧾 Pending payments</b>\n{SEP}\nNothing waiting. All caught up.", kb([btn("‹ Back", "admin")])
+    lines = [f"<b>🧾 Pending payments</b>\n{SEP}",
+             "Check each code in your M-Pesa statement first.", ""]
+    lines += [f"#{i} · {esc(plan)} · <code>{esc(code)}</code> · chat {cid}" for i, cid, plan, code in rows]
+    buttons = [[btn(f"✅ #{i} {plan}", f"ap:{i}"), btn(f"❌ #{i}", f"rj:{i}")] for i, _, plan, _ in rows]
+    return "\n".join(lines), InlineKeyboardMarkup(buttons + [[btn("‹ Back", "admin")]])
+
+
+async def show(q, text, markup):
+    try:
+        await q.edit_message_text(text, reply_markup=markup, parse_mode=HTML, disable_web_page_preview=True)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    data = q.data or ""
+    cid = update.effective_chat.id
+
+    if data.startswith(("ap:", "rj:")):  # approve / reject buttons, admin only
+        if cid != ADMIN_ID:
+            await q.answer()
+            return
+        result = await approve_payment(ctx.bot, data[3:], data.startswith("ap:"))
+        await q.answer(result)
+        text, markup = pending_screen()
+        await show(q, text, markup)
+        return
+
+    await q.answer()
+    ctx.user_data.pop("await", None)
+    text = markup = None
+    parts = data.split(":")
+    plan = parts[1] if len(parts) > 1 and parts[1] in PLANS else None
+
+    if data == "home":
+        text, markup = home_screen(cid)
+    elif data == "plans":
+        text, markup = plans_screen()
+    elif parts[0] == "sub" and plan:
+        text, markup = method_screen(plan)
+    elif parts[0] == "mp" and plan:
+        text, markup = mpesa_screen(cid, plan)
+    elif parts[0] == "paid" and plan:
+        ctx.user_data["await"] = ("code", plan)
+        text = (f"<b>Send your M-Pesa code</b>\n{SEP}\nType the confirmation code from the SMS as a message now "
+                "(for example <code>QWE1R2T3Y4</code>).")
+        markup = kb([btn("✖ Cancel", "home")])
+    elif parts[0] == "cr" and plan and NP_KEY:
+        text, markup = crypto_screen(plan)
+    elif parts[0] == "cc" and plan and len(parts) == 3 and parts[2] in COINS and NP_KEY:
+        get_user(cid)
+        text, markup = await create_crypto_payment(cid, plan, parts[2])
+    elif data == "myplan":
+        text, markup = myplan_screen(cid)
+    elif data == "bankroll":
+        text, markup = bankroll_screen(cid)
+    elif data == "br:custom":
+        ctx.user_data["await"] = ("bankroll", None)
+        text = f"<b>Custom bankroll</b>\n{SEP}\nType your amount in KSh as a message, for example <code>35000</code>."
+        markup = kb([btn("✖ Cancel", "bankroll")])
+    elif parts[0] == "br":
+        try:
+            amount = float(parts[1])
+        except (IndexError, ValueError):
+            return
+        get_user(cid)
+        db.execute("update users set bankroll=? where chat_id=?", (amount, cid))
+        db.commit()
+        text, markup = bankroll_screen(cid, saved=True)
+    elif data == "books":
+        text, markup = books_screen(cid)
+    elif data == "how":
+        text, markup = how_screen()
+    elif data == "admin" or parts[0] == "adm":
+        if cid != ADMIN_ID:
+            return
+        if data == "admin":
+            text, markup = admin_screen()
+        elif data == "adm:subs":
+            text, markup = f"<pre>{esc(subscribers_text())}</pre>", kb([btn("‹ Back", "admin")])
+        elif data == "adm:stats":
+            text, markup = f"<pre>{esc(stats_text())}</pre>", kb([btn("‹ Back", "admin")])
+        elif data == "adm:pending":
+            text, markup = pending_screen()
+        elif data == "adm:backup":
+            await send_backup(ctx.bot, "Manual backup")
+            text, markup = admin_screen("💾 Backup sent to this chat.")
+    if text:
+        await show(q, text, markup)
+
+
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Handles replies expected after a button: an M-Pesa code or a custom bankroll amount."""
+    state = ctx.user_data.get("await")
+    if not state or not update.message or not update.message.text:
+        return
+    kind, _ = state
+    cid = update.effective_chat.id
+    text = update.message.text.strip()
+    if kind == "code":
+        ok, msg = await submit_payment_code(ctx.bot, cid, text)
+        if ok:
+            ctx.user_data.pop("await", None)
+        await update.message.reply_text(msg, reply_markup=kb([home_btn()]))
+    elif kind == "bankroll":
+        try:
+            amount = float(re.sub(r"[,\s]|ksh", "", text, flags=re.I))
+            assert 1000 <= amount <= 10_000_000
+        except (ValueError, AssertionError):
+            await update.message.reply_text("Please send a number between 1,000 and 10,000,000, for example 35000.")
+            return
+        get_user(cid)
+        db.execute("update users set bankroll=? where chat_id=?", (amount, cid))
+        db.commit()
+        ctx.user_data.pop("await", None)
+        await update.message.reply_text(f"✅ Bankroll set to KSh {amount:,.0f}.",
+                                        reply_markup=kb([btn("📊 My Plan", "myplan"), home_btn()]))
+
+
+async def post_init(app):
+    await app.bot.set_my_commands([
+        BotCommand("menu", "Open the main menu"), BotCommand("status", "My plan"),
+        BotCommand("books", "Bookmaker links"), BotCommand("bankroll", "Set your bankroll, e.g. /bankroll 20000")])
+
+
 def main():
     start_health_server()
-    app = Application.builder().token(BOT_TOKEN).build()
-    for name, fn in [("start", start), ("pay", pay), ("crypto", crypto), ("paid", paid), ("approve", approve),
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    for name, fn in [("start", start), ("menu", start), ("pay", pay), ("crypto", crypto), ("paid", paid), ("approve", approve),
                      ("reject", reject), ("status", status), ("books", books), ("subscribers", subscribers), ("grant", grant), ("backup", backup_cmd), ("stats", stats), ("bankroll", bankroll)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/restore"), restore))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(tick, interval=POLL_SECONDS, first=5)
     app.job_queue.run_repeating(backup_job, interval=6 * 3600, first=300)
     app.job_queue.run_repeating(check_crypto, interval=60, first=30)
