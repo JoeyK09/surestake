@@ -16,7 +16,8 @@ import time
 import sqlite3
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 
 import requests
 from dotenv import load_dotenv
@@ -63,6 +64,8 @@ NP_FINAL = ("finished", "failed", "expired", "refunded")
 
 API = "https://api.the-odds-api.com/v4"
 PLAN_DAYS = 30
+REFERRAL_BONUS_DAYS = int(os.getenv("REFERRAL_BONUS_DAYS", "7"))
+BOT_USERNAME = os.getenv("BOT_USERNAME", "MysurestakeBot")
 PLANS = {
     "basic":   {"price": 1330, "delay": 120, "daily_cap": 10,    "markets": {"h2h"}},
     "premium": {"price": 3899, "delay": 0,   "daily_cap": 10**6, "markets": {"h2h", "totals"}},
@@ -90,9 +93,11 @@ create table if not exists sent(
 
 def init_db():
     db.executescript(SCHEMA)
-    for col in ("reminded_for", "expired_for"):  # which expiry date a reminder was already sent for
+    for col, decl in (("reminded_for", "real default 0"), ("expired_for", "real default 0"),
+                      ("referred_by", "integer"), ("ref_rewarded", "integer default 0"),
+                      ("min_profit", "real default 0"), ("alerts_on", "integer default 1")):
         try:
-            db.execute(f"alter table users add column {col} real default 0")
+            db.execute(f"alter table users add column {col} {decl}")
         except sqlite3.OperationalError:
             pass
     db.commit()
@@ -279,15 +284,18 @@ async def tick(context: ContextTypes.DEFAULT_TYPE):
 
         live = db.execute("select key, first_seen, payload from arbs where last_seen=?", (ts,)).fetchall()
         users = [u for u in db.execute(
-            "select chat_id, plan, expires, pending_plan, bankroll from users").fetchall() if is_active(u)]
+            "select chat_id, plan, expires, pending_plan, bankroll, coalesce(min_profit,0), coalesce(alerts_on,1) from users"
+        ).fetchall() if is_active(u)]
         day_start = ts - ts % 86400
-        for cid, plan, _, _, bankroll in users:
+        for cid, plan, _, _, bankroll, minp, alerts_on in users:
+            if not alerts_on:
+                continue
             cfg = PLANS[plan]
             sent_today = db.execute(
                 "select count(*) from sent where chat_id=? and sent_at>=?", (cid, day_start)).fetchone()[0]
             for key, first_seen, payload in sorted(live, key=lambda r: -json.loads(r[2])["profit"]):
                 a = json.loads(payload)
-                if a["market"] not in cfg["markets"] or ts - first_seen < cfg["delay"]:
+                if a["market"] not in cfg["markets"] or ts - first_seen < cfg["delay"] or a["profit"] < minp:
                     continue
                 if sent_today >= cfg["daily_cap"]:
                     break
@@ -307,6 +315,24 @@ async def tick(context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- bot commands ----------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    ctx.user_data.pop("await", None)
+    cid = update.effective_chat.id
+    existed = db.execute("select 1 from users where chat_id=?", (cid,)).fetchone()
+    u = get_user(cid)
+    if not existed and ctx.args and ctx.args[0].startswith("ref_"):
+        try:
+            ref = int(ctx.args[0][4:])
+        except ValueError:
+            ref = 0
+        if ref and ref != cid and db.execute("select 1 from users where chat_id=?", (ref,)).fetchone():
+            db.execute("update users set referred_by=? where chat_id=?", (ref, cid))
+            db.commit()
+    name = update.effective_user.first_name if update.effective_user else None
+    text, markup = home_screen(cid, name) if is_active(u) else welcome_screen(name)
+    await update.message.reply_text(text, reply_markup=markup, parse_mode=HTML)
+
+
+async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.pop("await", None)
     text, markup = home_screen(update.effective_chat.id)
     await update.message.reply_text(text, reply_markup=markup, parse_mode=HTML)
@@ -386,6 +412,7 @@ async def check_crypto(context: ContextTypes.DEFAULT_TYPE):
         try:
             if st == "finished":
                 exp = activate(cid, plan)
+                await reward_referrer(context.bot, cid)
                 await context.bot.send_message(
                     cid, f"Crypto payment confirmed. {plan.title()} is active until {datetime.fromtimestamp(exp, timezone.utc):%d %b %Y}.")
             elif st in ("confirming", "confirmed", "sending"):
@@ -441,6 +468,7 @@ async def approve_payment(bot, pid, approve=True):
         exp = activate(cid, plan)
         db.execute("update payments set status='approved' where id=?", (pid,))
         db.commit()
+        await reward_referrer(bot, cid)
         msg, markup = (f"✅ Payment confirmed. {plan.title()} is active until {fmt_date(exp)}.",
                        kb([btn("📊 My Plan", "myplan"), btn("🏠 Menu", "home")]))
         result = f"Approved #{pid}."
@@ -690,16 +718,19 @@ def home_btn():
     return btn("🏠 Menu", "home")
 
 
-def home_screen(cid):
+def home_screen(cid, name=None):
     u = get_user(cid)
     if is_active(u):
         status_line = f"✅ <b>{u[1].title()}</b> plan active until <b>{fmt_date(u[2])}</b>"
     else:
         status_line = "⚪ No active plan yet"
+    greet = f"Welcome back, {esc(name)}!\n" if name else ""
     text = (f"<b>🎯 SureStake</b>\n<i>Surebet alerts with ready-made stake splits</i>\n{SEP}\n"
-            f"{status_line}\n{SEP}\nWhat would you like to do?")
+            f"{greet}{status_line}\n{pulse_line()}\n{SEP}\nWhat would you like to do?")
     rows = [[btn("💎 Plans & Subscribe", "plans")],
             [btn("📊 My Plan", "myplan"), btn("💰 Bankroll", "bankroll")],
+            [btn("🧮 Calculator", "calc"), btn("📩 Sample Alert", "sample")],
+            [btn("⚙️ Alert Settings", "settings"), btn("🎁 Refer & Earn", "ref")],
             [btn("🏦 Bookmakers", "books"), btn("❓ How it works", "how")]]
     if cid == ADMIN_ID:
         rows.append([btn("🛠 Admin Panel", "admin")])
@@ -806,6 +837,131 @@ def how_screen():
     return text, kb([btn("💎 Plans & Subscribe", "plans")], [btn("‹ Back", "home")])
 
 
+def pulse_line():
+    rows = db.execute("select payload from arbs where first_seen>?", (time.time() - 86400,)).fetchall()
+    if not rows:
+        return "📡 Scanning markets around the clock"
+    best = max(json.loads(r[0]).get("profit", 0) for r in rows)
+    return f"📡 Last 24h: <b>{len(rows)}</b> surebets spotted · best <b>{best:.2f}%</b>"
+
+
+def welcome_screen(name=None):
+    hi = f", {esc(name)}" if name else ""
+    text = (f"<b>🎯 Welcome to SureStake{hi}!</b>\n<i>Spot surebets before they vanish.</i>\n{SEP}\n"
+            "Price gaps between bookmakers can lock in a profit whatever the result. We scan the odds around the "
+            "clock and message you the moment one appears, with the exact stake for every bet.\n\n"
+            "<b>✨ What you get</b>\n"
+            "⚡ Live surebet alerts\n"
+            "🧮 A ready-made stake split for your bankroll\n"
+            "🔗 One-tap buttons to open each bookmaker\n"
+            "🎚 Alerts filtered to the profit level you want\n"
+            "🎁 Free days when friends join\n"
+            f"{SEP}\n{pulse_line()}\n{SEP}\n"
+            "👇 <b>New here?</b> See a sample alert or try the free calculator.")
+    return text, kb([btn("💎 See Plans & Pricing", "plans")],
+                    [btn("📩 Sample Alert", "sample"), btn("🧮 Free Calculator", "calc")],
+                    [btn("🎁 Refer & Earn", "ref"), btn("❓ How it works", "how")],
+                    [btn("🏠 Main menu", "home")])
+
+
+def calc_screen():
+    text = (f"<b>🧮 Surebet Calculator</b>\n{SEP}\n"
+            "Send me the best odds for each outcome, separated by spaces.\n\n"
+            "• Two outcomes: <code>2.10 2.05</code>\n"
+            "• Three outcomes: <code>3.40 3.60 2.30</code>\n"
+            "• With your own bankroll: <code>2.10 2.05 / 10000</code>\n\n"
+            "I'll tell you if it's a surebet and how to split your stake. Send as many as you like.\n"
+            "<i>Taxes and bookmaker fees aren't included.</i>")
+    return text, kb([btn("‹ Back", "home")])
+
+
+def calc_text(raw, default_bankroll):
+    """Returns an HTML result, or None if the input can't be read."""
+    left, _, right = raw.partition("/")
+    try:
+        odds = [float(x) for x in re.split(r"[\s,;]+", left.strip()) if x]
+        bankroll = float(re.sub(r"[,\s]|ksh", "", right, flags=re.I)) if right.strip() else default_bankroll
+    except ValueError:
+        return None
+    if not 2 <= len(odds) <= 4 or any(o <= 1 for o in odds) or bankroll <= 0:
+        return None
+    tot = sum(1 / o for o in odds)
+    if tot < 1:
+        lines = [f"✅ <b>Surebet!</b> Profit locked in: <b>{(1 / tot - 1) * 100:.2f}%</b>", ""]
+        for i, o in enumerate(odds, 1):
+            lines.append(f"Bet {i} @ {o:g}: <b>KSh {bankroll * (1 / o) / tot:,.0f}</b>")
+        lines += ["", f"Bankroll KSh {bankroll:,.0f} → return about <b>KSh {bankroll / tot:,.0f}</b> "
+                      f"(profit about KSh {bankroll / tot - bankroll:,.0f})"]
+    else:
+        lines = [f"❌ <b>Not a surebet.</b> The combined margin is <b>{(tot - 1) * 100:.2f}%</b> against you.", "",
+                 "Look for higher odds on at least one outcome."]
+    return "\n".join(lines)
+
+
+def sample_screen():
+    start = (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    legs = {"Example FC": [2.06, "Bookmaker A", 2.06, "x"], "Sample United": [2.02, "Bookmaker B", 2.02, "y"]}
+    tot = sum(1 / v[0] for v in legs.values())
+    a = {"sport": "Example League", "home": "Example FC", "away": "Sample United", "start": start,
+         "market": "h2h", "point": None, "profit": round((1 / tot - 1) * 100, 2), "legs": legs}
+    text = (f"<b>📩 Sample alert</b>\n{SEP}\n<i>Example numbers only, to show you the format.</i>\n\n"
+            f"{esc(format_alert(a, 10000))}\n{SEP}\n"
+            "Real alerts look like this, with buttons to open each bookmaker. Your stakes follow your own bankroll.")
+    return text, kb([btn("💎 Get alerts like this", "plans")], [btn("🧮 Try the calculator", "calc")],
+                    [btn("‹ Back", "home")])
+
+
+def settings_screen(cid):
+    get_user(cid)
+    minp, on = db.execute("select coalesce(min_profit,0), coalesce(alerts_on,1) from users where chat_id=?",
+                          (cid,)).fetchone()
+    shown = "any" if not minp else f"{minp:g}%+"
+    text = (f"<b>⚙️ Alert Settings</b>\n{SEP}\n🔔 Alerts: <b>{'ON' if on else 'PAUSED'}</b>\n"
+            f"🎚 Minimum profit: <b>{shown}</b>\n\nA higher minimum means fewer, bigger alerts.")
+
+    def chip(v, label):
+        return btn(("✅ " if minp == v else "") + label, f"minp:{v}")
+    return text, kb([btn("⏸ Pause alerts" if on else "▶️ Resume alerts", "alerts:toggle")],
+                    [chip(0, "Any"), chip(1, "1%+"), chip(2, "2%+"), chip(3, "3%+")],
+                    [btn("‹ Back", "home")])
+
+
+def referral_screen(cid):
+    get_user(cid)
+    link = f"https://t.me/{BOT_USERNAME}?start=ref_{cid}"
+    joined = db.execute("select count(*) from users where referred_by=?", (cid,)).fetchone()[0]
+    paid_n = db.execute("select count(*) from users where referred_by=? and ref_rewarded=1", (cid,)).fetchone()[0]
+    text = (f"<b>🎁 Refer &amp; Earn</b>\n{SEP}\n"
+            f"Invite friends. When someone you refer subscribes, you get <b>{REFERRAL_BONUS_DAYS} free days</b>.\n\n"
+            f"Your link (tap to copy):\n<code>{esc(link)}</code>\n{SEP}\n"
+            f"👥 Joined: <b>{joined}</b>\n💎 Subscribed: <b>{paid_n}</b>\n"
+            f"🎁 Free days earned: <b>{paid_n * REFERRAL_BONUS_DAYS}</b>")
+    share = "https://t.me/share/url?" + urlencode(
+        {"url": link, "text": "Surebet alerts with ready-made stake splits. Check out SureStake 🎯"})
+    return text, InlineKeyboardMarkup([[InlineKeyboardButton("📤 Share your link", url=share)],
+                                       [btn("‹ Back", "home")]])
+
+
+async def reward_referrer(bot, cid):
+    """Give the referrer free days the first time someone they referred pays for a plan."""
+    row = db.execute("select referred_by, coalesce(ref_rewarded,0) from users where chat_id=?", (cid,)).fetchone()
+    if not row or not row[0] or row[1]:
+        return
+    ref = row[0]
+    db.execute("update users set ref_rewarded=1 where chat_id=?", (cid,))
+    db.commit()
+    ru = get_user(ref)
+    plan = ru[1] if is_active(ru) else "basic"
+    exp = activate(ref, plan, REFERRAL_BONUS_DAYS)
+    try:
+        await bot.send_message(
+            ref, f"🎉 Someone you referred just subscribed! You earned {REFERRAL_BONUS_DAYS} free days. "
+                 f"Your {plan.title()} plan now runs until {fmt_date(exp)}.",
+            reply_markup=kb([btn("📊 My Plan", "myplan")]))
+    except Exception as e:
+        log.warning("referral notify failed %s: %s", ref, e)
+
+
 def admin_screen(note=""):
     now = time.time()
     active = db.execute("select count(*) from users where plan is not null and expires>?", (now,)).fetchone()[0]
@@ -892,6 +1048,29 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         db.execute("update users set bankroll=? where chat_id=?", (amount, cid))
         db.commit()
         text, markup = bankroll_screen(cid, saved=True)
+    elif data == "calc":
+        ctx.user_data["await"] = ("calc", None)
+        text, markup = calc_screen()
+    elif data == "sample":
+        text, markup = sample_screen()
+    elif data == "ref":
+        text, markup = referral_screen(cid)
+    elif data == "settings":
+        text, markup = settings_screen(cid)
+    elif data == "alerts:toggle":
+        get_user(cid)
+        db.execute("update users set alerts_on = 1 - coalesce(alerts_on, 1) where chat_id=?", (cid,))
+        db.commit()
+        text, markup = settings_screen(cid)
+    elif parts[0] == "minp" and len(parts) == 2:
+        try:
+            value = float(parts[1])
+        except ValueError:
+            return
+        get_user(cid)
+        db.execute("update users set min_profit=? where chat_id=?", (value, cid))
+        db.commit()
+        text, markup = settings_screen(cid)
     elif data == "books":
         text, markup = books_screen(cid)
     elif data == "how":
@@ -927,6 +1106,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if ok:
             ctx.user_data.pop("await", None)
         await update.message.reply_text(msg, reply_markup=kb([home_btn()]))
+    elif kind == "calc":
+        result = calc_text(text, get_user(cid)[4])
+        if result is None:
+            await update.message.reply_text("I couldn't read that. Send odds like 2.10 2.05 (or 2.10 2.05 / 10000).")
+        else:
+            await update.message.reply_text(result, parse_mode=HTML, reply_markup=kb([home_btn()]))
     elif kind == "bankroll":
         try:
             amount = float(re.sub(r"[,\s]|ksh", "", text, flags=re.I))
@@ -943,6 +1128,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app):
+    global BOT_USERNAME
+    BOT_USERNAME = app.bot.username or BOT_USERNAME
     await app.bot.set_my_commands([
         BotCommand("menu", "Open the main menu"), BotCommand("status", "My plan"),
         BotCommand("books", "Bookmaker links"), BotCommand("bankroll", "Set your bankroll, e.g. /bankroll 20000")])
@@ -951,7 +1138,7 @@ async def post_init(app):
 def main():
     start_health_server()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-    for name, fn in [("start", start), ("menu", start), ("pay", pay), ("crypto", crypto), ("paid", paid), ("approve", approve),
+    for name, fn in [("start", start), ("menu", menu), ("pay", pay), ("crypto", crypto), ("paid", paid), ("approve", approve),
                      ("reject", reject), ("status", status), ("books", books), ("subscribers", subscribers), ("grant", grant), ("backup", backup_cmd), ("stats", stats), ("bankroll", bankroll)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(MessageHandler(filters.Document.ALL & filters.CaptionRegex(r"^/restore"), restore))
